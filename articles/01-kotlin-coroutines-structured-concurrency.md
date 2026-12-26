@@ -306,6 +306,7 @@ JUnit 报告显示 `tests="9" skipped="0" failures="0" errors="0"`，测试总�
 ```mermaid
 flowchart TB
     OUTER["外层/父作用域取消"]
+    OWNER["独立作用域所有者显式 cancel() / ViewModel clear()"]
 
     subgraph NORMAL[coroutineScope 与 Job]
         S1["CoroutineScope"] --> J1["Job（父）"]
@@ -318,7 +319,7 @@ flowchart TB
         J1 -->|3. 等全部子协程结束后返回| R1["作用域 Job 完成；失败则重抛"]
     end
 
-    subgraph SUPERVISED[supervisorScope 与 SupervisorJob]
+    subgraph SUPERVISED[supervisorScope 与带父节点的 SupervisorJob]
         S2["CoroutineScope"] --> J2["SupervisorJob（父）"]
         J2 --> A2["Child A"]
         J2 --> B2["Child B"]
@@ -327,20 +328,32 @@ flowchart TB
         J2 -.->|2. 外层取消仍向下级联| A2
         J2 -.->|2. 外层取消仍向下级联| B2
         J2 -.->|2. 外层取消仍向下级联| C2
-        J2 -->|3a. supervisorScope：等块与子任务结束| R2["返回；作用域 Job 完成"]
-        J2 -->|3b. 独立 SupervisorJob：未 cancel/clear| R3["作用域保持 active"]
+        J2 -->|3. supervisorScope 等块与子任务结束| R2["返回；作用域 Job 完成"]
+    end
+
+    subgraph INDEPENDENT[无父节点的独立 SupervisorJob]
+        S3["独立 CoroutineScope"] --> J3["SupervisorJob（根，无父 Job）"]
+        J3 --> A3["Child A"]
+        J3 --> B3["Child B"]
+        J3 --> C3["Child C（失败）"]
+        C3 -->|1. 失败不取消父与兄弟| HANDLE3["Deferred.await 或 CoroutineExceptionHandler"]
+        J3 -.->|2. 显式取消向下级联| A3
+        J3 -.->|2. 显式取消向下级联| B3
+        J3 -.->|2. 显式取消向下级联| C3
+        J3 -->|3. 未显式 cancel/clear| R3["作用域保持 active"]
     end
 
     OUTER -.->|取消向下传播| J1
     OUTER -.->|取消向下传播| J2
+    OWNER -.->|显式取消根作用域| J3
 ```
 
 读图要点：
 
 - 普通 `Job` / `coroutineScope`：子协程失败先向上触发父节点取消；父节点再把取消信号向下发给所有兄弟；等所有子协程结束，`coroutineScope` 返回，作用域 Job 完成；若有失败则把原始异常抛给调用方。
-- `supervisorScope`：块内部使用 `SupervisorJob`，所以子协程失败不会触发父节点取消，兄弟继续跑。它仍然会等块和所有子协程结束后才返回，返回后这个作用域 Job 就完成了，并不会一直 active。
-- 独立 `CoroutineScope(SupervisorJob())`：没有“块结束即完成”的约束；子任务完成后，只要没有调用 `cancel()` 或被 ViewModel `clear()`，它可以继续 active 并接收后续任务（`viewModelScope` 属于这种长期作用域，直到 ViewModel 被清除）。
-- `SupervisorJob` 只阻断“失败向上传播”，不阻断“取消向下传播”：外层/父作用域取消时，普通 `Job` 和 `SupervisorJob` 两条路径的取消信号都会向下到达所有子协程。
+- `supervisorScope` 与 `SupervisorJob(parent)`：块内部使用 `SupervisorJob`（其父节点是调用方协程的 `Job`），所以子协程失败不会触发父节点取消，兄弟继续跑；但外层/父作用域取消时，取消信号仍会沿实际父子关系向下传播到该作用域及所有子协程。`supervisorScope` 会等块和所有子协程结束后才返回，返回后这个作用域 Job 就完成了，并不会一直 active。
+- 独立 `CoroutineScope(SupervisorJob())`：没有父 `Job`，也没有“块结束即完成”的约束；子任务完成后，只要所有者没有显式调用 `cancel()`（ViewModel 场景是 `clear()` 触发 `onCleared()`），它可以继续 active 并接收后续任务（`viewModelScope` 属于这种长期作用域，直到 ViewModel 被清除）。外层取消不会自动波及它，只能由所有者显式取消。
+- `SupervisorJob` 只阻断“失败向上传播”，不阻断“取消向下传播”，但**自动向下传播的前提是存在实际父子 Job 关系**：外层/父作用域取消时，普通 `Job`、`supervisorScope` 内的 `SupervisorJob` 和 `SupervisorJob(parent)` 都会把取消信号向下传到所有子协程；无父节点的独立 `SupervisorJob()` 不受外层取消影响，必须显式取消根作用域。
 - `supervisorScope` 只隔离子协程内部的失败；如果块自身的代码抛出异常（例如未捕获的 `await()` 失败），该异常会取消其余子任务并从 `supervisorScope` 重抛。
 
 ## 4. 3 个直击盲区的灵魂反问 Q&A
@@ -386,9 +399,9 @@ try {
 
 1. **CPS 变换与隐藏参数**：每个 `suspend` 函数编译后都会多出一个隐藏参数 `Continuation<T>`（可以理解为“回调 + 上下文”），返回值在 JVM 上通常是 `Object`：要么是最终结果，要么是特殊哨兵 `COROUTINE_SUSPENDED`，表示“我挂起了，稍后通过 Continuation 恢复”。
 2. **状态机与标签**：编译器把挂起函数体改写成类似 `switch (label)` 的状态机。每个挂起点（`delay`、`await()`、`suspendCancellableCoroutine` 等）对应一个 `label`；跨挂起点还要用到的局部变量会被提升成生成类的字段，保存在 `ContinuationImpl` 对象里。
-3. **挂起不是阻塞线程**：执行到真正会挂起的点时，函数返回 `COROUTINE_SUSPENDED` 并沿调用栈一层层返回，底层线程立刻被释放去做别的任务；稍后由恢复方调用 `Continuation.resumeWith(结果)`。如果该续体带有 `CoroutineDispatcher`（如 `Dispatchers.Default`、`Dispatchers.IO`）或测试调度器，会先由调度器派发到合适线程，再由 `resumeWith` 驱动状态机的 `invokeSuspend` 从保存的 `label` 继续执行。
+3. **挂起不是阻塞线程**：执行到真正会挂起的点时，函数返回 `COROUTINE_SUSPENDED` 并沿调用栈一层层返回，底层线程立刻被释放去做别的任务；稍后由恢复方调用 `Continuation.resumeWith(结果)`。如果续体上下文带有 `CoroutineDispatcher`（如 `Dispatchers.Default`、`Dispatchers.IO`）或测试调度器，恢复时会先检查 `isDispatchNeeded()`：**只有需要派发时**才调用 `dispatch` 投递到目标线程；不需要派发时（例如 `Dispatchers.Unconfined` 或自定义 `isDispatchNeeded()` 返回 `false` 的调度器），直接在恢复调用发生的当前线程调用 `resumeWith`，驱动状态机的 `invokeSuspend` 从保存的 `label` 继续执行。
 
-对比 Go 的 `goroutine`：goroutine 是 Go 运行时管理的 M:N 并发执行单元，有自己的可增长栈（初始约 2KB）和运行时的栈切换、抢占调度；Kotlin JVM 协程没有独立栈，挂起时只是堆上的一个 `Continuation` 状态机对象，由调度器在线程池上恢复，因此十万级并发挂起协程的内存成本仍然很低（而一个 JVM 线程栈通常是几百 KB 起步）。
+对比 Go 的 `goroutine`：goroutine 是 Go 运行时管理的 M:N 并发执行单元，有自己的可增长栈（初始约 2KB）和运行时的栈切换、抢占调度；Kotlin JVM 协程没有独立栈，挂起时只是堆上的一个 `Continuation` 状态机对象，恢复时按需派发到线程池（无需派发时也可在当前线程直接恢复），因此十万级并发挂起协程的内存成本仍然很低（而一个 JVM 线程栈通常是几百 KB 起步）。
 
 代价也要认清：Kotlin 协程是**协作式**的，只有在挂起点（例如 `delay`、`yield()`）才可能让出执行权；`ensureActive()` 只是同步检查取消状态，不会挂起或让出线程，但能在非挂起代码里立刻抛出 `CancellationException`（适合在 CPU 密集循环里定期检查）。在协程里写 CPU 死循环且不检查取消不会自动被抢占，调用 `Thread.sleep` 或阻塞 JDBC 也会把底层线程卡住（这类阻塞 I/O 应放到 `Dispatchers.IO`，必要时用 `runInterruptible`）。理解“状态机 + 调度器 + 协作取消”之后，`CancellationException` 为什么会在挂起点或 `ensureActive()` 检查点出现、为什么 `NonCancellable` 能救回 `finally` 里的清理，就都顺理成章了。
 
