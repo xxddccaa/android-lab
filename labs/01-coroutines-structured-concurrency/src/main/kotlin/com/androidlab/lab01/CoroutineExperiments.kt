@@ -10,7 +10,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
@@ -61,8 +63,9 @@ private suspend fun recordCard(
     try {
         cards[name] = deferred.await()
     } catch (e: CancellationException) {
-        // Rethrow cancellation so a cancelled screen is never mistaken for a card-level failure.
-        throw e
+        // await() throws CancellationException for both caller cancellation and a card-local timeout; propagate only the former.
+        currentCoroutineContext().ensureActive()
+        errors[name] = e.message ?: e::class.simpleName.orEmpty()
     } catch (e: Exception) {
         errors[name] = e.message ?: e::class.simpleName.orEmpty()
     }

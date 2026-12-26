@@ -1,6 +1,6 @@
 # Kotlin 协程与结构化并发：从 Go 的 goroutine / errgroup 说起（Lab 01）
 
-> 配套实验模块：`labs/01-coroutines-structured-concurrency`。全部 7 个单测运行在 `runTest` 虚拟时间上，纯 JVM 秒级完成，零 `Thread.sleep`、零残留任务。
+> 配套实验模块：`labs/01-coroutines-structured-concurrency`。全部 9 个单测运行在 `runTest` 虚拟时间上，纯 JVM 秒级完成，零 `Thread.sleep`、零残留任务。
 
 ## 1. 一句话直觉 + 跨栈类比
 
@@ -24,16 +24,18 @@
 
 如果你更熟悉 React 或 Linux：
 
-- React 的 `useEffect` cleanup + `AbortController`，本质上是在组件卸载时主动取消副作用；Android 的 `viewModelScope` / `lifecycleScope` 做的是同一件事，只是把“页面销毁 → 取消所有子协程”交给 `CoroutineScope` 的 `Job` 树自动级联，而不是在每个 effect 里手写 cleanup。
-- Linux 的 cgroup / 进程组提供父子层级的资源归属直觉，但内核 `SIGKILL` 是强杀；协程取消是用户态协作式的，必须靠代码在挂起点配合。
+- React 的 `useEffect` cleanup + `AbortController`，本质上是在组件卸载时主动取消副作用。Android 里对应的不是“一个 scope 管所有页面”，而是按生命周期边界选作用域：`Activity` 整体生命周期用 `lifecycleScope`；`Fragment` 的视图工作（更新 View、动画、收集驱动 UI 的流）用 `viewLifecycleOwner.lifecycleScope`，它在 `onDestroyView` 时取消，避免持有已经销毁的视图；需要跨屏幕旋转继续存在的数据/业务逻辑放在 `viewModelScope`，它在 ViewModel 被清除（`onCleared`）时才取消，旋转屏幕不会清掉它。这样“离开页面/销毁视图 → 取消对应子协程”由 `CoroutineScope` 的 `Job` 树自动级联，而不是在每个 effect 里手写 cleanup。
+- Linux 的 cgroup / 进程组提供父子层级的资源归属直觉，但内核 `SIGKILL` 是强杀；协程取消是用户态协作式的，必须靠代码在挂起点或检查点配合。
 
-**为什么 Android 上必须结构化并发？** 页面（Activity / Fragment / ViewModel）是有明确生命周期的。点返回键、旋转屏幕、进程回收时，如果还用 `GlobalScope` 或野生回调跑网络请求，会出现三个典型事故：
+**为什么 Android 上必须结构化并发？** 页面和视图有明确的生命周期。用户返回退出页面、Fragment 视图销毁、Activity 销毁重建时，如果还用 `GlobalScope` 或不受生命周期管理的回调跑网络请求，会出现三类典型事故：
 
 1. **内存泄漏**：请求还活着，持有已销毁的 Activity / View 引用，GC 回收不掉。
 2. **无效回调 / 崩溃**：请求返回后去更新已经销毁的 UI 或已清空的 Adapter，轻则脏数据，重则崩溃。
 3. **重复请求与状态错乱**：旧请求没取消，新页面又发起一份，晚到的旧结果覆盖新状态。
 
-`viewModelScope` / `lifecycleScope` 都是绑定了生命周期的 `CoroutineScope`（`viewModelScope` 内部还用了 `SupervisorJob`，避免一个子任务失败把整个 ViewModel 作用域干掉）。接下来 3 组实验，正好对应上面这三类真实问题。
+再强调两个容易混淆的边界：第一，屏幕旋转不等于 ViewModel 被清理，`viewModelScope` 可以跨旋转继续工作；真正需要在视图销毁时停掉的 Fragment 视图任务应绑定 `viewLifecycleOwner.lifecycleScope`。第二，**进程被杀**（系统回收或崩溃终止）会直接结束整个进程，进程内不会留下旧协程继续回调，也不保证 `finally` 清理一定执行；它不属于“进程内协程泄漏”，不能和页面/视图销毁混为一谈。
+
+`viewModelScope` / `lifecycleScope` / `viewLifecycleOwner.lifecycleScope` 都是绑定了相应生命周期的 `CoroutineScope`（`viewModelScope` 内部还用了 `SupervisorJob`，避免一个子任务失败把整个 ViewModel 作用域干掉）。接下来 3 组实验，正好对应取消传播、故障隔离与协作取消这些现实问题。
 
 ## 2. 3 组踩坑版 vs 正解版真实实验 + 实跑单测输出
 
@@ -140,8 +142,9 @@ private suspend fun recordCard(
     try {
         cards[name] = deferred.await()
     } catch (e: CancellationException) {
-        // Rethrow cancellation so a cancelled screen is never mistaken for a card-level failure.
-        throw e
+        // await() throws CancellationException for both caller cancellation and a card-local timeout; propagate only the former.
+        currentCoroutineContext().ensureActive()
+        errors[name] = e.message ?: e::class.simpleName.orEmpty()
     } catch (e: Exception) {
         errors[name] = e.message ?: e::class.simpleName.orEmpty()
     }
@@ -176,6 +179,7 @@ suspend fun loadDashboardIsolated(
 
 - Bad 用例给 `feed` / `recommendations` 挂了 `trackingLoader`；`weather` 50ms 失败后，`loadDashboardFailFast` 抛出 `IllegalStateException("weather unavailable")`，事件列表里 `feed:cancelled`、`recommendations:cancelled` 都出现，且没有任何 `:success`。注意：即使在 `coroutineScope` 里用的是 `async`，子协程失败也会立刻取消父作用域和兄弟，不需要等到 `await()` 才生效；`await()` 只是把异常重新抛给调用方。
 - Good 用例断言 `snapshot.cards == mapOf("feed" to "feed", "recommendations" to "recommendations")`，同时 `snapshot.errors == mapOf("weather" to "weather unavailable")`。这里 `weather` 的 `async` 是真的抛出了异常，全靠 `supervisorScope` 拦住失败向上传播才没有取消 `feed` / `recommendations`；`recordCard` 再在 `await()` 时把局部失败收进 `errors`。如果换成 `coroutineScope`，这段代码会直接失败并抛出异常（第 5 节挑战 B 可以亲手验证）。
+- `recordCard` 还要区分 `await()` 抛出的 `CancellationException` 到底来自哪里：如果调用方已取消，必须继续向上传播；如果是某张卡片自己的取消或超时（例如卡片内部 `withTimeout` 抛出 `TimeoutCancellationException`）而调用方仍 active，则只应记为这张卡的局部失败。代码用 `currentCoroutineContext().ensureActive()` 做这个判定：调用方已取消时它会立刻抛出取消异常，调用方仍 active 时它正常返回，随后把错误写进 `errors`。两条回归分别锁定这两种情况：① 仅 `feed` 在 25ms 超时（`withTimeout`）时，调用方保持 active，`weather` 与 `recommendations` 仍正常完成，`errors` 中只有 `feed`；② 调用方在 50ms 主动取消时，三张卡全部被取消，`loadDashboardIsolated` 随调用方一起取消，不会返回“局部失败”快照。
 - 额外还有一条 `SupervisorJob` 用例：给长期存活的 `CoroutineScope(SupervisorJob() + dispatcher + CoroutineExceptionHandler)` 同时启动两个 `launch`，一个 50ms 失败、一个 100ms 完成；断言 handler 收到 `"weather unavailable"`、兄弟正常完成、父作用域 `isActive` 仍为 `true`。这展示了 `viewModelScope` 这类长期作用域的正确处理方式：`SupervisorJob` 只隔离失败，不会自动替你处理异常，`launch` 的异常要交给 `CoroutineExceptionHandler`（或子协程内部自行捕获），测试里不能让异常变成未捕获异常污染其他用例。
 
 一句话选型：整页数据要么全有要么报错的“事务式加载”用 `coroutineScope`；多张独立卡片允许局部降级的场景用 `supervisorScope` / `SupervisorJob`。
@@ -248,7 +252,7 @@ suspend fun runCancellationAwareWorker(events: MutableList<String>) {
 
 ### 实跑单测输出
 
-`./gradlew --no-daemon --console=plain :labs/01-coroutines-structured-concurrency:test` 的真实通过输出（7/7，已去除本机绝对路径；耗时随机器波动）：
+`./gradlew --no-daemon --console=plain :labs/01-coroutines-structured-concurrency:test` 的真实通过输出（9/9，已去除本机绝对路径；耗时随机器波动）：
 
 ```text
 > Task :labs:01-coroutines-structured-concurrency:test
@@ -261,9 +265,13 @@ CoroutineExperimentsTest > cancellation - catch Exception swallows CancellationE
 
 CoroutineExperimentsTest > fault isolation - supervisorScope keeps healthy cards when one card fails() PASSED
 
+CoroutineExperimentsTest > fault isolation - single card timeout is recorded while caller stays active() PASSED
+
 CoroutineExperimentsTest > leak - coroutineScope ticker stops when parent scope is cancelled() PASSED
 
 CoroutineExperimentsTest > fault isolation - SupervisorJob keeps siblings alive and routes failures to handler() PASSED
+
+CoroutineExperimentsTest > fault isolation - caller cancellation propagates through loadDashboardIsolated() PASSED
 
 CoroutineExperimentsTest > cancellation - rethrowing and NonCancellable cleanup stops work and finishes cleanup() PASSED
 
@@ -271,17 +279,25 @@ BUILD SUCCESSFUL in 5s
 4 actionable tasks: 4 executed
 ```
 
-再跑一次带 `--info` 的同一命令，关键构建实证如下（路径前缀已脱敏）：
+模块清理后带 `--info` 重跑（`:test` 若已 `UP-TO-DATE` 不会重新生成所展示的报告日志，因此显式清理模块或加 `--rerun-tasks`）：
 
-```text
-> Task :labs:01-coroutines-structured-concurrency:test
-Finished generating test XML results (0.005 secs) into: labs/01-coroutines-structured-concurrency/build/test-results/test
-Finished generating test html results (0.008 secs) into: labs/01-coroutines-structured-concurrency/build/reports/tests/test
-BUILD SUCCESSFUL in 5s
-4 actionable tasks: 4 executed
+```bash
+./gradlew --no-daemon --console=plain :labs/01-coroutines-structured-concurrency:clean :labs/01-coroutines-structured-concurrency:test --info
 ```
 
-JUnit 报告显示 `tests="7" skipped="0" failures="0" errors="0"`，测试总耗时约 0.05s——全部用 `runTest` 虚拟时间推进，没有 `Thread.sleep`，也没有残留协程。
+关键构建实证如下（路径前缀已脱敏）：
+
+```text
+> Task :labs:01-coroutines-structured-concurrency:clean
+...
+> Task :labs:01-coroutines-structured-concurrency:test
+Finished generating test XML results (0.006 secs) into: labs/01-coroutines-structured-concurrency/build/test-results/test
+Finished generating test html results (0.006 secs) into: labs/01-coroutines-structured-concurrency/build/reports/tests/test
+BUILD SUCCESSFUL in 5s
+5 actionable tasks: 5 executed
+```
+
+JUnit 报告显示 `tests="9" skipped="0" failures="0" errors="0"`，测试总耗时约 0.06s——全部用 `runTest` 虚拟时间推进，没有 `Thread.sleep`，也没有残留协程。
 
 ## 3. 一张 Mermaid 底层原理图
 
@@ -289,6 +305,8 @@ JUnit 报告显示 `tests="7" skipped="0" failures="0" errors="0"`，测试总�
 
 ```mermaid
 flowchart TB
+    OUTER["外层/父作用域取消"]
+
     subgraph NORMAL[coroutineScope 与 Job]
         S1["CoroutineScope"] --> J1["Job（父）"]
         J1 --> A1["Child A"]
@@ -297,7 +315,7 @@ flowchart TB
         C1 -->|1. 非取消异常上抛| J1
         J1 -->|2. 取消信号向下级联| A1
         J1 -->|2. 取消信号向下级联| B1
-        J1 -->|3. 等所有子协程结束后重抛| OUT1["调用方收到异常"]
+        J1 -->|3. 等全部子协程结束后返回| R1["作用域 Job 完成；失败则重抛"]
     end
 
     subgraph SUPERVISED[supervisorScope 与 SupervisorJob]
@@ -305,19 +323,25 @@ flowchart TB
         J2 --> A2["Child A"]
         J2 --> B2["Child B"]
         J2 --> C2["Child C（失败）"]
-        C2 -->|1. 异常只留在本子协程| HANDLE2["Deferred.await 或 CoroutineExceptionHandler"]
-        J2 -.->|2. 不取消父与兄弟| A2
-        J2 -.->|2. 不取消父与兄弟| B2
-        A2 -->|3. 继续正常完成| OUT2["父作用域保持 active"]
-        B2 -->|3. 继续正常完成| OUT2
+        C2 -->|1. 失败不取消父与兄弟| HANDLE2["Deferred.await 或 CoroutineExceptionHandler"]
+        J2 -.->|2. 外层取消仍向下级联| A2
+        J2 -.->|2. 外层取消仍向下级联| B2
+        J2 -.->|2. 外层取消仍向下级联| C2
+        J2 -->|3a. supervisorScope：等块与子任务结束| R2["返回；作用域 Job 完成"]
+        J2 -->|3b. 独立 SupervisorJob：未 cancel/clear| R3["作用域保持 active"]
     end
+
+    OUTER -.->|取消向下传播| J1
+    OUTER -.->|取消向下传播| J2
 ```
 
 读图要点：
 
-- 普通 `Job`：子协程失败先向上触发父节点取消；父节点再把取消信号向下发给所有兄弟；等所有子协程结束，原始异常从 `coroutineScope` 抛给调用方。
-- `SupervisorJob` / `supervisorScope`：子协程失败不会触发父节点取消，兄弟继续跑；失败异常由该子协程自己交出去——`launch` 交给 `CoroutineExceptionHandler`（或线程未捕获异常处理器），`async` 留在 `Deferred` 里等 `await()` 取。
-- 别漏了对称面：**`SupervisorJob` 只阻断“失败向上传播”，不阻断“取消向下传播”。** 如果父作用域自己被取消了，无论是普通 `Job` 还是 `SupervisorJob`，所有子协程一样会被取消。
+- 普通 `Job` / `coroutineScope`：子协程失败先向上触发父节点取消；父节点再把取消信号向下发给所有兄弟；等所有子协程结束，`coroutineScope` 返回，作用域 Job 完成；若有失败则把原始异常抛给调用方。
+- `supervisorScope`：块内部使用 `SupervisorJob`，所以子协程失败不会触发父节点取消，兄弟继续跑。它仍然会等块和所有子协程结束后才返回，返回后这个作用域 Job 就完成了，并不会一直 active。
+- 独立 `CoroutineScope(SupervisorJob())`：没有“块结束即完成”的约束；子任务完成后，只要没有调用 `cancel()` 或被 ViewModel `clear()`，它可以继续 active 并接收后续任务（`viewModelScope` 属于这种长期作用域，直到 ViewModel 被清除）。
+- `SupervisorJob` 只阻断“失败向上传播”，不阻断“取消向下传播”：外层/父作用域取消时，普通 `Job` 和 `SupervisorJob` 两条路径的取消信号都会向下到达所有子协程。
+- `supervisorScope` 只隔离子协程内部的失败；如果块自身的代码抛出异常（例如未捕获的 `await()` 失败），该异常会取消其余子任务并从 `supervisorScope` 重抛。
 
 ## 4. 3 个直击盲区的灵魂反问 Q&A
 
@@ -337,7 +361,7 @@ try {
 
 正确做法有两种：
 
-1. 像本单 `recordCard` 一样写出显式 `try/catch`，第一个 `catch` 就是 `CancellationException` 并重抛，再捕获 `Exception` 转成业务结果。
+1. 像本单 `recordCard` 一样写出显式 `try/catch`：先捕获 `CancellationException`，再用 `currentCoroutineContext().ensureActive()` 判断调用方是否真的被取消——调用方已取消就让它继续抛出取消异常；调用方仍 active 时，说明这是子任务自身的取消或超时（例如 `TimeoutCancellationException`），可以转成局部业务失败。随后再捕获普通 `Exception` 转成业务结果。
 2. 只在不包含挂起调用的纯同步代码里用 `runCatching`；在协程里要么不用它，要么封装一个先重抛 `CancellationException` 的 `runCatchingCancellable`。
 
 另外，`runCatching` 连 `OutOfMemoryError` 这类 `Error` 也会一并捕获，本身就不适合作为协程业务层的万能错误兜底。
@@ -347,11 +371,12 @@ try {
 先把“异常存哪儿”和“会不会取消父作用域”分开：
 
 - **普通 `coroutineScope` / `Job` 层级：**
-  - `launch` 返回 `Job`，没有结果值。在普通 `Job` 层级中，子协程出现未捕获异常时会向上取消父 `Job`，进而取消所有兄弟；当异常到达根协程（或直接挂在 `SupervisorJob` 下的子协程）时，会交给 `CoroutineExceptionHandler`，没有 handler 就进入线程的未捕获异常处理器。
-  - `async` 返回 `Deferred<T>`，异常会保存在这个 `Deferred` 里，在调用 `await()` 时重新抛出。但要注意：**在普通结构化作用域里，子 `async` 失败同样会立刻取消父作用域和兄弟**，并不需要等 `await()` 才发生——实验 2 的 `loadDashboardFailFast` 已经用测试证明了这一点：`weather` 在 50ms 失败时，正在等待的 `feed.await()` 和 `recommendations` 都被连带取消，最后调用方收到原始 `IllegalStateException`。
+  - `launch` 返回 `Job`，没有结果值。在普通 `Job` 层级中，子协程出现未处理的非取消异常时会向上取消父 `Job`，进而取消所有兄弟。只有**根 `launch`** 或**受监督的 `launch`**（例如直接挂在 `SupervisorJob` / `supervisorScope` 下的 `launch`）的未处理非取消异常才会交给 `CoroutineExceptionHandler`，没有 handler 就进入线程的未捕获异常处理器。
+  - **根 `async` 不会把异常交给 `CoroutineExceptionHandler`**：即使它内部的结构化子 `launch` 失败，异常也会被存进这个 `async` 自己的 `Deferred`，直到调用 `await()` 才抛出。`async` 返回 `Deferred<T>`；在普通结构化作用域里，子 `async` 失败同样会立刻取消父作用域和兄弟，并不需要等 `await()` 才发生——实验 2 的 `loadDashboardFailFast` 已用测试证明：`weather` 在 50ms 失败时，正在等待的 `feed.await()` 和 `recommendations` 都被连带取消，最终调用方收到原始 `IllegalStateException`。
 - **`supervisorScope` / `SupervisorJob` 层级：**
-  - 子协程失败不会取消父作用域和兄弟。`launch` 的异常直接走 `CoroutineExceptionHandler`（或线程未捕获异常处理器），所以测试里我们显式挂了 handler 来接收 `"weather unavailable"`，避免未捕获异常干扰其他用例。
-  - `async` 的异常不会自动向上抛，而是留在 `Deferred` 里，只有 `await()` 时才抛出。如果既不 `await()` 也不做其他处理，这个异常可能被静默丢掉，所以并发返回结果时仍要逐个 `await()`，并像 `recordCard` 那样在 `await()` 处把失败转成显式结果。
+  - 子协程失败不会取消父作用域和兄弟。受监督的 `launch` 若出现未处理的非取消异常，会直接走 `CoroutineExceptionHandler`（或线程未捕获异常处理器），所以测试里我们显式挂了 handler 来接收 `"weather unavailable"`，避免未捕获异常干扰其他用例。
+  - `async` 的异常不会自动向上抛，而是留在 `Deferred` 里，只有 `await()` 时才抛出。如果既不 `await()` 也不做其他处理，这个异常可能被静默丢掉，所以并发返回结果时仍要逐个 `await()`，并像 `recordCard` 那样在 `await()` 处区分调用方取消与单卡局部取消/超时，把后者转成显式结果。
+  - 注意：`supervisorScope` 只隔离“子协程内部”的失败。如果 `supervisorScope` 块内的代码不捕获 `await()` 抛出的失败，让异常直接从块体逃出，它仍会取消其余尚未完成的子任务并重抛；`recordCard` 在 `await()` 处捕获局部失败，正是为了避免这种情况。
 
 实践建议：不需要返回值、只是触发副作用的并发任务用 `launch`，并在子协程内部兜住业务异常；需要并发拆解并汇总结果时用 `async` + `await()`；允许局部降级的场景用 `supervisorScope`，同时确保每条失败路径都有明确去处（结果对象或 handler）。
 
@@ -361,11 +386,11 @@ try {
 
 1. **CPS 变换与隐藏参数**：每个 `suspend` 函数编译后都会多出一个隐藏参数 `Continuation<T>`（可以理解为“回调 + 上下文”），返回值在 JVM 上通常是 `Object`：要么是最终结果，要么是特殊哨兵 `COROUTINE_SUSPENDED`，表示“我挂起了，稍后通过 Continuation 恢复”。
 2. **状态机与标签**：编译器把挂起函数体改写成类似 `switch (label)` 的状态机。每个挂起点（`delay`、`await()`、`suspendCancellableCoroutine` 等）对应一个 `label`；跨挂起点还要用到的局部变量会被提升成生成类的字段，保存在 `ContinuationImpl` 对象里。
-3. **挂起不是阻塞线程**：执行到真正会挂起的点时，函数返回 `COROUTINE_SUSPENDED` 并沿调用栈一层层返回，底层线程立刻被释放去做别的任务；稍后由 `CoroutineDispatcher`（如 `Dispatchers.Default` 的线程池、`Dispatchers.IO` 的 IO 线程池）或测试调度器调用 `invokeSuspend(结果)`，从保存的 `label` 继续执行。
+3. **挂起不是阻塞线程**：执行到真正会挂起的点时，函数返回 `COROUTINE_SUSPENDED` 并沿调用栈一层层返回，底层线程立刻被释放去做别的任务；稍后由恢复方调用 `Continuation.resumeWith(结果)`。如果该续体带有 `CoroutineDispatcher`（如 `Dispatchers.Default`、`Dispatchers.IO`）或测试调度器，会先由调度器派发到合适线程，再由 `resumeWith` 驱动状态机的 `invokeSuspend` 从保存的 `label` 继续执行。
 
 对比 Go 的 `goroutine`：goroutine 是 Go 运行时管理的 M:N 并发执行单元，有自己的可增长栈（初始约 2KB）和运行时的栈切换、抢占调度；Kotlin JVM 协程没有独立栈，挂起时只是堆上的一个 `Continuation` 状态机对象，由调度器在线程池上恢复，因此十万级并发挂起协程的内存成本仍然很低（而一个 JVM 线程栈通常是几百 KB 起步）。
 
-代价也要认清：Kotlin 协程是**协作式**的，只有遇到挂起点或主动调用 `ensureActive()` / `yield()` 才会让出执行权。在协程里写 CPU 死循环不会自动被抢占，调用 `Thread.sleep` 或阻塞 JDBC 也会把底层线程卡住（这类阻塞 I/O 应放到 `Dispatchers.IO`，必要时用 `runInterruptible`）。理解“状态机 + 调度器 + 协作取消”之后，`CancellationException` 为什么只在挂起点出现、为什么 `NonCancellable` 能救回 `finally` 里的清理，就都顺理成章了。
+代价也要认清：Kotlin 协程是**协作式**的，只有在挂起点（例如 `delay`、`yield()`）才可能让出执行权；`ensureActive()` 只是同步检查取消状态，不会挂起或让出线程，但能在非挂起代码里立刻抛出 `CancellationException`（适合在 CPU 密集循环里定期检查）。在协程里写 CPU 死循环且不检查取消不会自动被抢占，调用 `Thread.sleep` 或阻塞 JDBC 也会把底层线程卡住（这类阻塞 I/O 应放到 `Dispatchers.IO`，必要时用 `runInterruptible`）。理解“状态机 + 调度器 + 协作取消”之后，`CancellationException` 为什么会在挂起点或 `ensureActive()` 检查点出现、为什么 `NonCancellable` 能救回 `finally` 里的清理，就都顺理成章了。
 
 ## 5. 5 分钟手痒小挑战
 

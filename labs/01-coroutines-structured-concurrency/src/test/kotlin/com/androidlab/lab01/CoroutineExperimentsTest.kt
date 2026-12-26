@@ -12,6 +12,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -133,6 +134,60 @@ class CoroutineExperimentsTest {
 
         assertEquals(mapOf("feed" to "feed", "recommendations" to "recommendations"), snapshot.cards)
         assertEquals(mapOf("weather" to "weather unavailable"), snapshot.errors)
+    }
+
+    @Test
+    fun `fault isolation - single card timeout is recorded while caller stays active`() = runTest {
+        val snapshot = loadDashboardIsolated(
+            loadFeed = {
+                withTimeout(25) {
+                    delay(100)
+                    "feed"
+                }
+            },
+            loadWeather = {
+                delay(50)
+                "weather"
+            },
+            loadRecommendations = {
+                delay(100)
+                "recommendations"
+            },
+        )
+
+        assertEquals(mapOf("weather" to "weather", "recommendations" to "recommendations"), snapshot.cards)
+        assertEquals(setOf("feed"), snapshot.errors.keys)
+        assertTrue(snapshot.errors.getValue("feed").contains("Timed out", ignoreCase = true))
+    }
+
+    @Test
+    fun `fault isolation - caller cancellation propagates through loadDashboardIsolated`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val callerScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val events = mutableListOf<String>()
+        val job = callerScope.launch {
+            loadDashboardIsolated(
+                loadFeed = trackingLoader("feed", 100, "feed", events),
+                loadWeather = trackingLoader("weather", 100, "weather", events),
+                loadRecommendations = trackingLoader("recommendations", 100, "recommendations", events),
+            )
+        }
+
+        try {
+            runCurrent()
+            advanceTimeBy(50)
+            runCurrent()
+            callerScope.cancel()
+            advanceUntilIdle()
+
+            assertTrue(job.isCancelled)
+            assertEquals(
+                setOf("feed:cancelled", "weather:cancelled", "recommendations:cancelled"),
+                events.toSet(),
+            )
+        } finally {
+            callerScope.cancel()
+        }
     }
 
     @Test
